@@ -8,11 +8,15 @@
 //! `endpoint` event with a session-specific path. The client sends its JSON-RPC
 //! messages to that path, and receives responses as `message` events.
 
+use crate::http_guard::{
+    enforce_endpoint_policy, has_media_type, single_header, EndpointGuard, EndpointPolicy,
+    ErrorFormat, OriginPolicy, ValidatedOrigin,
+};
 use crate::mcp::ToolServer;
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{header, uri::Authority, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -89,12 +93,23 @@ where
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    let compatibility = Compatibility::new(server, authorities, cancellation);
+    let compatibility = Compatibility::new(server, cancellation);
+    let guard = EndpointGuard::new(EndpointPolicy {
+        authorities,
+        origin: OriginPolicy::LoopbackOrListener,
+        host_error: "MCP Host is not allowed",
+        origin_error: "MCP Origin is not allowed",
+        error_format: ErrorFormat::PlainText,
+    });
     Router::new()
         .route_service("/mcp", http)
         .layer(middleware::from_fn_with_state(
             compatibility,
             compatibility_middleware::<S>,
+        ))
+        .layer(middleware::from_fn_with_state(
+            guard,
+            enforce_endpoint_policy,
         ))
 }
 
@@ -103,8 +118,6 @@ where
 struct Compatibility<S> {
     /// Makes a server for each legacy SSE session.
     server: S,
-    /// The permitted `host:port` forms of the listener.
-    authorities: [String; 2],
     /// Stops all legacy SSE sessions during daemon shutdown.
     cancellation: CancellationToken,
     /// Active legacy SSE sessions, by their query parameter.
@@ -116,10 +129,9 @@ where
     S: ServerHandler + Clone + Send + Sync + 'static,
 {
     /// Makes an empty compatibility layer.
-    fn new(server: S, authorities: [String; 2], cancellation: CancellationToken) -> Self {
+    fn new(server: S, cancellation: CancellationToken) -> Self {
         Self {
             server,
-            authorities,
             cancellation,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -244,10 +256,10 @@ async fn compatibility_middleware<S>(
 where
     S: ServerHandler + Clone + Send + Sync + 'static,
 {
-    let origin = match validate_request(request.uri(), request.headers(), &state.authorities) {
-        Ok(origin) => origin,
-        Err(error) => return error.into_response(),
-    };
+    let origin = request
+        .extensions()
+        .get::<ValidatedOrigin>()
+        .map(|origin| origin.0.clone());
     let method = request.method().clone();
     let mut response = if method == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
@@ -256,7 +268,7 @@ where
     } else if method == Method::GET && opens_legacy_sse(request.headers()) {
         state.open_legacy_sse()
     } else if method == Method::POST {
-        if is_json_content_type(request.headers()) {
+        if has_media_type(request.headers(), "application/json") {
             request.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
@@ -471,86 +483,6 @@ fn legacy_session_id(uri: &Uri) -> Option<&str> {
     })
 }
 
-/// Returns `true` for a JSON HTTP content type.
-fn is_json_content_type(headers: &HeaderMap) -> bool {
-    single_header(headers, header::CONTENT_TYPE)
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-}
-
-/// Validates Host and Origin, and returns the Origin header for CORS.
-fn validate_request(
-    uri: &Uri,
-    headers: &HeaderMap,
-    authorities: &[String; 2],
-) -> Result<Option<HeaderValue>, HttpRejection> {
-    let host = if headers.contains_key(header::HOST) {
-        single_header(headers, header::HOST)
-    } else {
-        uri.authority().map(Authority::as_str)
-    };
-    if !host.is_some_and(|host| authority_allowed(host, authorities)) {
-        return Err(rejection(StatusCode::FORBIDDEN, "MCP Host is not allowed"));
-    }
-    if !headers.contains_key(header::ORIGIN) {
-        return Ok(None);
-    }
-    let origin = single_header(headers, header::ORIGIN)
-        .filter(|origin| origin_permitted(origin, authorities))
-        .ok_or_else(|| rejection(StatusCode::FORBIDDEN, "MCP Origin is not allowed"))?;
-    HeaderValue::from_str(origin)
-        .map(Some)
-        .map_err(|_| rejection(StatusCode::FORBIDDEN, "MCP Origin is not allowed"))
-}
-
-/// Returns `true` if a Host value names the listener.
-fn authority_allowed(value: &str, authorities: &[String; 2]) -> bool {
-    let Ok(authority) = value.parse::<Authority>() else {
-        return false;
-    };
-    authorities.iter().any(|allowed| {
-        let allowed: Authority = allowed.parse().expect("bound listener authority is valid");
-        authority.host().eq_ignore_ascii_case(allowed.host())
-            && authority.port_u16() == allowed.port_u16()
-    })
-}
-
-/// Returns `true` for an HTTP or HTTPS Origin on loopback or the listener.
-fn origin_permitted(value: &str, authorities: &[String; 2]) -> bool {
-    value.parse::<Uri>().is_ok_and(|origin| {
-        origin.scheme_str().is_some_and(|scheme| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        }) && origin
-            .authority()
-            .is_some_and(|authority| origin_authority_permitted(authority, authorities))
-            && origin.path() == "/"
-            && origin.query().is_none()
-    })
-}
-
-/// Returns `true` if an Origin authority names loopback or the listener.
-fn origin_authority_permitted(authority: &Authority, authorities: &[String; 2]) -> bool {
-    !authority.as_str().contains('@')
-        && (is_loopback_host(authority.host())
-            || authorities.iter().any(|permitted| {
-                let permitted: Authority = permitted
-                    .parse()
-                    .expect("bound listener authority is valid");
-                authority.host().eq_ignore_ascii_case(permitted.host())
-            }))
-}
-
-/// Returns `true` for `localhost` or a loopback IP literal.
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .as_ref()
-            .is_ok_and(std::net::IpAddr::is_loopback)
-}
-
 /// Adds headers for browser MCP clients.
 fn add_cors_headers(headers: &mut HeaderMap, origin: Option<&HeaderValue>) {
     if let Some(origin) = origin {
@@ -571,13 +503,6 @@ fn add_cors_headers(headers: &mut HeaderMap, origin: Option<&HeaderValue>) {
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static("MCP-Protocol-Version, Mcp-Session-Id"),
     );
-}
-
-/// Returns a header that occurs exactly one time.
-fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
 }
 
 /// A fixed HTTP error response.

@@ -12,6 +12,7 @@
 //! a bridge, relaunch it or wait for it.
 
 use crate::error::DomainError;
+use crate::http_guard::single_header;
 use crate::jsonrpc::{self, Incoming};
 use crate::model::{RpcEnvelope, SessionRecord};
 use crate::paths::atomic_write;
@@ -269,11 +270,7 @@ impl Drop for PendingRequestGuard<'_> {
 
 /// Returns the credential of one `Authorization: Bearer <token>` header.
 pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
+    let value = single_header(headers, header::AUTHORIZATION)?;
     let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())

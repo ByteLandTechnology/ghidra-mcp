@@ -28,16 +28,22 @@ mod tests;
 pub use url::request_url;
 
 use crate::error::DomainError;
+use crate::http_guard::{
+    drain_stream, enforce_endpoint_policy, has_media_type, single_header, EndpointGuard,
+    EndpointPolicy, ErrorFormat, OriginPolicy,
+};
 use crate::import::{is_gpr_path, ImportOptions, OpenOptions};
 use crate::project::{persist_binary_with_options, validate_file_name};
 use crate::state::McpState;
 use anyhow::{Context, Result};
 use axum::{
     body::{Body, BodyDataStream},
-    extract::State,
-    http::{header, uri::Authority, HeaderMap, StatusCode, Uri},
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
-    Json,
+    routing::post,
+    Json, Router,
 };
 use futures::StreamExt;
 use serde::Deserialize;
@@ -55,12 +61,6 @@ use uuid::Uuid;
 
 /// The time during which an unused upload credential is valid.
 const GRANT_LIFETIME: Duration = Duration::from_mins(10);
-
-/// The maximum number of bytes that the daemon reads and discards after it refuses an upload.
-const DRAIN_LIMIT: u64 = 1024 * 1024 * 1024;
-
-/// The maximum time that the daemon reads and discards bytes after it refuses an upload.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The parameters of `ghidra_upload prepare`.
 #[derive(Deserialize)]
@@ -216,9 +216,8 @@ impl UploadService {
         ))
     }
 
-    /// Examines the Host and Origin of the request, and then uses its credential.
-    fn authorize(&self, uri: &Uri, headers: &HeaderMap) -> UploadResult<UploadGrant> {
-        self.validate_authority(uri, headers)?;
+    /// Consumes and returns the single-use upload credential from `headers`.
+    fn authorize(&self, headers: &HeaderMap) -> UploadResult<UploadGrant> {
         let credential = crate::bridge::bearer_token(headers)
             .ok_or_else(|| UploadError::unauthorized("a valid upload credential is required"))?;
         let now = Instant::now();
@@ -232,73 +231,17 @@ impl UploadService {
             .ok_or_else(|| UploadError::unauthorized("upload credential has expired or was used"))
     }
 
-    /// Accepts only the Host of the listener. Accepts no Origin, or an `http`
-    /// Origin of the listener. This stops DNS rebinding and cross-site browser requests.
-    fn validate_authority(&self, uri: &Uri, headers: &HeaderMap) -> UploadResult<()> {
-        let host = if headers.contains_key(header::HOST) {
-            single_header(headers, header::HOST)
-        } else {
-            // HTTP/2 uses :authority, and a request can have no separate Host header.
-            uri.authority().map(Authority::as_str)
-        };
-        require(
-            host.is_some_and(|host| self.authority_allowed(host)),
-            StatusCode::FORBIDDEN,
-            "upload Host is not allowed",
-        )?;
-        if headers.contains_key(header::ORIGIN) {
-            let origin_allowed = single_header(headers, header::ORIGIN)
-                .and_then(|origin| origin.parse::<Uri>().ok())
-                .is_some_and(|origin| {
-                    origin
-                        .scheme_str()
-                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"))
-                        && origin
-                            .authority()
-                            .is_some_and(|authority| self.authority_allowed(authority.as_str()))
-                        && origin.path() == "/"
-                        && origin.query().is_none()
-                });
-            require(
-                origin_allowed,
-                StatusCode::FORBIDDEN,
-                "upload Origin is not allowed",
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Returns `true` if `value` is one of the `host:port` forms of the listener.
-    fn authority_allowed(&self, value: &str) -> bool {
-        let Ok(authority) = value.parse::<Authority>() else {
-            return false;
-        };
-        self.authorities.iter().any(|allowed| {
-            let allowed: Authority = allowed.parse().expect("bound listener authority is valid");
-            authority.host().eq_ignore_ascii_case(allowed.host())
-                && authority.port_u16() == allowed.port_u16()
-        })
-    }
-
     /// Receives one upload. It examines the request, writes the bytes to a
     /// temporary file, and calculates their MD5. Then it saves the binary and
     /// opens its session. Returns 200 when the session is ready, and 202 while it starts.
     async fn receive(
         &self,
-        uri: Uri,
         headers: HeaderMap,
         stream: &mut BodyDataStream,
     ) -> UploadResult<(StatusCode, Value)> {
-        let grant = self.authorize(&uri, &headers)?;
-        let octet_stream = single_header(&headers, header::CONTENT_TYPE)
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| {
-                value
-                    .trim()
-                    .eq_ignore_ascii_case("application/octet-stream")
-            });
+        let grant = self.authorize(&headers)?;
         require(
-            octet_stream,
+            has_media_type(&headers, "application/octet-stream"),
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "upload Content-Type must be application/octet-stream",
         )?;
@@ -408,10 +351,28 @@ impl UploadService {
     }
 }
 
+/// Makes the HTTP router for `POST /upload`.
+pub fn router(service: Arc<UploadService>) -> Router {
+    let guard = EndpointGuard::new(EndpointPolicy {
+        authorities: service.authorities.clone(),
+        origin: OriginPolicy::ListenerHttp,
+        host_error: "upload Host is not allowed",
+        origin_error: "upload Origin is not allowed",
+        error_format: ErrorFormat::DrainedJson(service.cancellation.clone()),
+    });
+    Router::new()
+        .route("/upload", post(upload))
+        .layer(DefaultBodyLimit::disable())
+        .layer(middleware::from_fn_with_state(
+            guard,
+            enforce_endpoint_policy,
+        ))
+        .with_state(service)
+}
+
 /// The handler of `POST /upload`.
-pub async fn upload(
+async fn upload(
     State(service): State<Arc<UploadService>>,
-    uri: Uri,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -421,45 +382,19 @@ pub async fn upload(
         () = service.cancellation.cancelled() => {
           Err(UploadError::new(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down"))
         }
-        result = service.receive(uri, headers, &mut stream) => result,
+        result = service.receive(headers, &mut stream) => result,
     };
     match result {
         Ok((status, body)) => (status, Json(body)).into_response(),
         Err(error) => {
             tokio::select! {
+                biased;
                 () = service.cancellation.cancelled() => {}
-                () = drain(&mut stream) => {}
+                () = drain_stream(&mut stream) => {}
             }
             (error.status, Json(json!({"error": error.message}))).into_response()
         }
     }
-}
-
-/// Reads and discards the other bytes of a refused upload.
-///
-/// Many clients send all of the body before they read the response. Some
-/// bytes can arrive after the daemon closes the connection. Then the operating
-/// system resets the connection, and the client does not get the error
-/// response. The limits stop a client that sends too much data.
-async fn drain(stream: &mut BodyDataStream) {
-    let discard = async {
-        let mut read = 0u64;
-        while let Some(Ok(chunk)) = stream.next().await {
-            read += chunk.len() as u64;
-            if read > DRAIN_LIMIT {
-                break;
-            }
-        }
-    };
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, discard).await;
-}
-
-/// Returns a header that occurs exactly once. A repeated header
-/// has the same effect as no header.
-fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
 }
 
 /// The result of the upload handler.

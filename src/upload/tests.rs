@@ -260,3 +260,299 @@ async fn accepts_firmware_import_flags_in_prepare() {
     let result = server.call("ghidra_upload".into(), arguments).await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
 }
+
+/// Makes an isolated upload service, its router, and its cancellation token.
+fn test_upload_router() -> (
+    tempfile::TempDir,
+    Arc<UploadService>,
+    Router,
+    CancellationToken,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let state = crate::state::test_state(root.path());
+    fs::create_dir_all(&state.paths.tmp_dir).unwrap();
+    let cancellation = CancellationToken::new();
+    let uploads = UploadService::new(state, authorities(), cancellation.child_token()).unwrap();
+    let app = router(uploads.clone());
+    (root, uploads, app, cancellation)
+}
+
+/// Prepares one four-byte upload credential and returns its `Authorization` header value.
+fn prepare_auth_header(uploads: &UploadService) -> String {
+    let params: PrepareParams =
+        serde_json::from_value(json!({ "fileName": "sample.bin", "size": 4 })).unwrap();
+    let (_, value) = uploads
+        .prepare("098f6bcd4621d373cade4e832627b4f6".to_string(), params)
+        .unwrap();
+    value["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Reads the JSON body of an upload HTTP response.
+async fn response_json(response: Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Checks `Host`, `:authority`, `Origin`, duplicate headers, and shutdown order on `POST /upload`.
+#[tokio::test]
+async fn post_upload_enforces_host_origin_duplicates_and_cancellation() {
+    let (_root, uploads, app, cancellation) = test_upload_router();
+    let auth = prepare_auth_header(&uploads);
+
+    for bad_host in ["evil.rebind.example", "evil.rebind.example:18489"] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .header(header::HOST, bad_host)
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from("test"))
+            .unwrap();
+        let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "upload Host is not allowed" }));
+    }
+
+    let mut dup_host = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, &auth)
+        .body(Body::empty())
+        .unwrap();
+    dup_host
+        .headers_mut()
+        .append(header::HOST, "localhost:18489".parse().unwrap());
+    let (status, body) = response_json(app.clone().oneshot(dup_host).await.unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, json!({ "error": "upload Host is not allowed" }));
+
+    for bad_origin in [
+        "https://127.0.0.1:18489",
+        "http://localhost:6274",
+        "http://evil.example:18489",
+        "http://127.0.0.1:18489/upload",
+        "http://127.0.0.1:18489?x=1",
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .header(header::HOST, "127.0.0.1:18489")
+            .header(header::ORIGIN, bad_origin)
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{bad_origin}");
+        assert_eq!(body, json!({ "error": "upload Origin is not allowed" }));
+    }
+
+    let mut dup_origin = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::ORIGIN, "http://127.0.0.1:18489")
+        .body(Body::empty())
+        .unwrap();
+    dup_origin
+        .headers_mut()
+        .append(header::ORIGIN, "http://localhost:18489".parse().unwrap());
+    let (status, body) = response_json(app.clone().oneshot(dup_origin).await.unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, json!({ "error": "upload Origin is not allowed" }));
+
+    // Authority-only HTTP/2 request and `authority_allowed` userinfo parity pass the guard.
+    let permitted = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost:18489/upload")
+        .header(header::ORIGIN, "http://user@127.0.0.1:18489")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = response_json(app.clone().oneshot(permitted).await.unwrap()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        json!({ "error": "a valid upload credential is required" })
+    );
+
+    // Guard rejections above did not consume `auth`.
+    let consume_check = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, &auth)
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = response_json(app.clone().oneshot(consume_check).await.unwrap()).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    cancellation.cancel();
+    let cancelled = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "evil.rebind.example")
+        .body(Body::from("test"))
+        .unwrap();
+    let (status, body) = response_json(app.oneshot(cancelled).await.unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, json!({ "error": "daemon is shutting down" }));
+}
+
+/// Checks `Content-Type` rules and single-use `UploadGrant` consumption on `415`.
+#[tokio::test]
+async fn post_upload_consumes_grant_on_invalid_content_type() {
+    let (_root, uploads, app, _cancellation) = test_upload_router();
+    let auth = prepare_auth_header(&uploads);
+
+    // Duplicate Authorization headers fail before grant removal.
+    let mut dup_auth = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, &auth)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::empty())
+        .unwrap();
+    dup_auth
+        .headers_mut()
+        .append(header::AUTHORIZATION, auth.parse().unwrap());
+    let (status, body) = response_json(app.clone().oneshot(dup_auth).await.unwrap()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        json!({ "error": "a valid upload credential is required" })
+    );
+
+    // Wrong Content-Type returns 415 after `authorize` removes the single-use grant.
+    let wrong_type = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::ORIGIN, "http://localhost:18489")
+        .header(header::AUTHORIZATION, &auth)
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from("test"))
+        .unwrap();
+    let (status, body) = response_json(app.clone().oneshot(wrong_type).await.unwrap()).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        body,
+        json!({ "error": "upload Content-Type must be application/octet-stream" })
+    );
+
+    let reuse = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, &auth)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from("test"))
+        .unwrap();
+    let (status, body) = response_json(app.clone().oneshot(reuse).await.unwrap()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        json!({ "error": "upload credential has expired or was used" })
+    );
+
+    // Duplicate Content-Type headers also return 415.
+    let auth2 = prepare_auth_header(&uploads);
+    let mut dup_type = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, &auth2)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::empty())
+        .unwrap();
+    dup_type.headers_mut().append(
+        header::CONTENT_TYPE,
+        "application/octet-stream".parse().unwrap(),
+    );
+    let (status, _) = response_json(app.clone().oneshot(dup_type).await.unwrap()).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Case-insensitive media type with parameters passes `has_media_type`.
+    let auth3 = prepare_auth_header(&uploads);
+    let parameterized = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, &auth3)
+        .header(header::CONTENT_TYPE, "Application/Octet-Stream; version=1")
+        .header(header::CONTENT_LENGTH, "8")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = response_json(app.oneshot(parameterized).await.unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({ "error": "upload Content-Length does not match the prepared size" })
+    );
+}
+
+/// Checks that refused `POST /upload` requests drain unread body chunks unless cancelled.
+#[tokio::test]
+async fn post_upload_drains_refused_request_bodies() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_root, _uploads, app, cancellation) = test_upload_router();
+    let make_body = || {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let tracked = counter.clone();
+        let stream = futures::stream::unfold(0usize, move |step| {
+            let tracked = tracked.clone();
+            async move {
+                (step < 3).then(|| {
+                    tracked.fetch_add(1, Ordering::SeqCst);
+                    (
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"part")),
+                        step + 1,
+                    )
+                })
+            }
+        });
+        (counter, Body::from_stream(stream))
+    };
+
+    let (guard_chunks, body) = make_body();
+    let bad_host = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "evil.rebind.example")
+        .body(body)
+        .unwrap();
+    let (status, _) = response_json(app.clone().oneshot(bad_host).await.unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(guard_chunks.load(Ordering::SeqCst), 3);
+
+    let (handler_chunks, body) = make_body();
+    let unauthorized = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .body(body)
+        .unwrap();
+    let (status, _) = response_json(app.clone().oneshot(unauthorized).await.unwrap()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(handler_chunks.load(Ordering::SeqCst), 3);
+
+    cancellation.cancel();
+    let (cancelled_chunks, body) = make_body();
+    let cancelled = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "evil.rebind.example")
+        .body(body)
+        .unwrap();
+    let (status, _) = response_json(app.oneshot(cancelled).await.unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(cancelled_chunks.load(Ordering::SeqCst), 0);
+}

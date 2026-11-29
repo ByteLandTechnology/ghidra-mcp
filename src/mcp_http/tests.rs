@@ -200,6 +200,99 @@ async fn enforces_origin_and_host_policies() {
     assert!(!accepts_event_stream("text/event-stream; q=0"));
 }
 
+/// Checks `@` user credentials, duplicate headers, `:authority` fallback, and `415` CORS headers.
+#[tokio::test]
+async fn rejects_userinfo_and_duplicates_and_keeps_cors_on_415() {
+    let app = test_router();
+    for bad_origin in [
+        "http://user@localhost:6274",
+        "http://user:secret@127.0.0.1:18489",
+        "http://localhost:6274/mcp",
+        "http://localhost:6274?sessionId=1",
+    ] {
+        let mut request = test_request(Method::POST, "/mcp", "{}");
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_static(bad_origin));
+        let response = app.clone().oneshot(request).await.expect("Origin check");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{bad_origin}");
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .is_none());
+        let bytes = to_bytes(response.into_body(), MAX_REQUEST_BODY_BYTES)
+            .await
+            .expect("403 body");
+        assert_eq!(&bytes[..], b"MCP Origin is not allowed");
+    }
+
+    let mut duplicate_host = test_request(Method::HEAD, "/mcp", Body::empty());
+    duplicate_host
+        .headers_mut()
+        .append(header::HOST, HeaderValue::from_static("localhost:18489"));
+    let response = app
+        .clone()
+        .oneshot(duplicate_host)
+        .await
+        .expect("duplicate Host");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+        .is_none());
+
+    let mut duplicate_origin = test_request(Method::HEAD, "/mcp", Body::empty());
+    duplicate_origin.headers_mut().append(
+        header::ORIGIN,
+        HeaderValue::from_static("http://localhost:6274"),
+    );
+    duplicate_origin.headers_mut().append(
+        header::ORIGIN,
+        HeaderValue::from_static("http://127.0.0.1:6274"),
+    );
+    let response = app
+        .clone()
+        .oneshot(duplicate_origin)
+        .await
+        .expect("duplicate Origin");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let authority_only = Request::builder()
+        .method(Method::HEAD)
+        .uri("http://localhost:18489/mcp")
+        .body(Body::empty())
+        .expect("authority request");
+    let response = app
+        .clone()
+        .oneshot(authority_only)
+        .await
+        .expect(":authority response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut wrong_media = test_request(Method::POST, "/mcp", "{}");
+    wrong_media.headers_mut().insert(
+        header::ORIGIN,
+        HeaderValue::from_static("http://localhost:6274"),
+    );
+    wrong_media
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    let response = app.oneshot(wrong_media).await.expect("415 response");
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("http://localhost:6274"))
+    );
+    assert_eq!(
+        response.headers().get(header::VARY),
+        Some(&HeaderValue::from_static("Origin"))
+    );
+}
+
 /// Makes sure that old Streamable HTTP initialization can omit client information.
 #[tokio::test]
 async fn accepts_old_initialize_without_client_info() {

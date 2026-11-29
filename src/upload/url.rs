@@ -3,6 +3,7 @@
 
 //! The absolute upload URL for one HTTP request.
 
+use crate::http_guard::single_header;
 use axum::http::{header, uri::Authority, HeaderMap, Uri};
 
 /// Returns the upload URL from proxy headers, an MCP Referer, or the request address.
@@ -135,13 +136,6 @@ fn first_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .split(',')
         .next()
         .map(str::trim)
-}
-
-/// Returns a header that occurs exactly one time.
-fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
 }
 
 #[cfg(test)]

@@ -644,11 +644,7 @@ use crate::state::McpState;
 use crate::tools::{Control, Daemon};
 use crate::upload::UploadService;
 use anyhow::{ensure, Context, Result};
-use axum::{
-    extract::DefaultBodyLimit,
-    routing::{get, post},
-    Router,
-};
+use axum::{routing::get, Router};
 use interprocess::local_socket::traits::tokio::Listener as _;
 use rmcp::ServiceExt;
 use std::net::SocketAddr;
@@ -709,19 +705,12 @@ pub async fn run(address: SocketAddr) -> Result<()> {
             mcp_url: format!("http://{address}/mcp"),
         },
     });
-    let mcp = crate::mcp_http::router(
-        server.clone(),
-        authorities.clone(),
-        cancellation.child_token(),
-    );
+    let mcp = crate::mcp_http::router(server.clone(), authorities, cancellation.child_token());
 
     let bridge = Router::new()
         .route(AGENT_WS_PATH, get(crate::bridge::agent_ws))
         .with_state(state.clone());
-    let upload = Router::new()
-        .route("/upload", post(crate::upload::upload))
-        .layer(DefaultBodyLimit::disable())
-        .with_state(uploads);
+    let upload = crate::upload::router(uploads);
     let app = Router::new().merge(mcp).merge(bridge).merge(upload);
 
     let mut servers = JoinSet::new();

@@ -61,6 +61,7 @@ A module uses only the modules in the layers below it:
 | `mcp` | The MCP handler. It runs calls in the daemon, or sends them from the proxy to the daemon. |
 | `mcp_http` | Streamable HTTP, legacy SSE sessions, CORS and HTTP compatibility. |
 | `upload` | Upload credentials and the `POST /upload` endpoint. |
+| `http_guard` | Declarative `Host` and `Origin` guard middleware, body drain and shared HTTP header helpers. |
 | `tools` | The MCP tools: the domain catalog, the local operations, the call validation and `ghidra_help`. |
 | `session` | Open, attach, launch, wait, relaunch, call, checkpoint, reset, delete, and close for sessions. |
 | `checkpoint` | Synchronized snapshots of `project.gpr` and `project.rep/`, retention limits, and atomic restore. |

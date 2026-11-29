@@ -59,6 +59,7 @@
 | `mcp` | MCP 处理程序。它在守护进程中运行调用，或从代理把调用发送给守护进程。 |
 | `mcp_http` | Streamable HTTP、旧式 SSE 会话、CORS 和 HTTP 兼容层。 |
 | `upload` | 上传凭据和 `POST /upload` 端点。 |
+| `http_guard` | 声明式 `Host` 与 `Origin` 守卫中间件、请求体排空和共享 HTTP 请求头辅助函数。 |
 | `tools` | MCP 工具：领域目录、本地操作、调用验证和 `ghidra_help`。 |
 | `session` | 会话的打开、挂接、启动、等待、重新启动、调用、检查点、重置、删除和关闭。 |
 | `checkpoint` | `project.gpr` 和 `project.rep/` 的同步快照、保留上限和原子恢复。 |

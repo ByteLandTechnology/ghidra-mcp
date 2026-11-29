@@ -21,7 +21,7 @@
 //!
 //! | Layer | Modules |
 //! |---|---|
-//! | Front ends | [`cli`], [`daemon`], [`mcp`], [`mcp_http`], [`upload`] |
+//! | Front ends | [`cli`], [`daemon`], [`http_guard`], [`mcp`], [`mcp_http`], [`upload`] |
 //! | Tools | [`tools`] (`ghidra_help` and the domain tools) |
 //! | Domain | [`session`], [`analysis`], [`project`], [`checkpoint`], [`import`] |
 //! | Bridge | [`bridge`], [`jsonrpc`] |
@@ -38,6 +38,7 @@ mod config;
 mod daemon;
 mod error;
 mod ghidra;
+mod http_guard;
 mod import;
 mod java_path;
 mod jsonrpc;

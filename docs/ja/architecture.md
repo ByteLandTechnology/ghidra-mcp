@@ -59,6 +59,7 @@ Unix では、ローカルソケットは Unix ドメインソケットです。
 | `mcp` | MCP ハンドラー。デーモン内で呼び出しを実行するか、プロキシからデーモンに呼び出しを送ります。 |
 | `mcp_http` | Streamable HTTP、旧式 SSE セッション、CORS、HTTP 互換性。 |
 | `upload` | アップロード資格情報と `POST /upload` エンドポイント。 |
+| `http_guard` | 宣言的な `Host` と `Origin` ガードミドルウェア、ボディ破棄、共有 HTTP ヘッダーヘルパー。 |
 | `tools` | MCP ツール：ドメインカタログ、ローカル操作、呼び出しの検証、`ghidra_help`。 |
 | `session` | セッションのオープン、アタッチ、起動、待機、再起動、呼び出し、チェックポイント、リセット、削除、クローズ。 |
 | `checkpoint` | `project.gpr` と `project.rep/` の同期スナップショット、保持上限、アトミックな復元。 |
