@@ -70,6 +70,7 @@ Unix では、ローカルソケットは Unix ドメインソケットです。
 | `state` | 共有状態：セッションごとに 1 つのエントリと、ジョブ。 |
 | `model` | セッション、ジョブ、応答のレコードと、セッションの状態機械。 |
 | `error` | 型付けされたドメインエラー（`DomainError`）と JSON-RPC プロトコルエラーコード。 |
+| `http_guard` | ステートレスな HTTP ヘッダー、メディアタイプ、`Host`、`Origin` の検証。 |
 | `config`、`paths` | `config.toml`、永続ホーム、ランタイムディレクトリ。 |
 | `process` | 子プロセス、ログローテーション（`RollingLogWriter`）、トークン秘匿化、プロセスツリー全体の停止。 |
 | `ghidra`、`java_path` | `analyzeHeadless` の検索と、Java 用のパス変換。 |
