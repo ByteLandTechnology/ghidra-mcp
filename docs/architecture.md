@@ -72,6 +72,7 @@ A module uses only the modules in the layers below it:
 | `state` | The shared state: one entry for each session, and the jobs. |
 | `model` | The session, job and response records, and the session state machine. |
 | `error` | Typed domain errors (`DomainError`) and JSON-RPC protocol error codes. |
+| `http_guard` | Stateless HTTP header, media-type, `Host`, and `Origin` checks. |
 | `config`, `paths` | `config.toml`, the persistent home and the runtime directory. |
 | `process` | Child processes, log rotation (`RollingLogWriter`), token redaction, and full process tree stop. |
 | `ghidra`, `java_path` | The search for `analyzeHeadless`, and the path conversion for Java. |
