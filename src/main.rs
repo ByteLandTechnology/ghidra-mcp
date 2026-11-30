@@ -26,7 +26,7 @@
 //! | Domain | [`session`], [`analysis`], [`project`], [`checkpoint`], [`import`] |
 //! | Bridge | [`bridge`], [`jsonrpc`] |
 //! | State | [`state`], [`model`] |
-//! | Platform | [`config`], [`paths`], [`java_path`], [`process`], [`ghidra`] |
+//! | Platform | [`http_guard`], [`config`], [`paths`], [`java_path`], [`process`], [`ghidra`] |
 //!
 //! `docs/architecture.md` in the repository describes the design.
 
@@ -38,6 +38,7 @@ mod config;
 mod daemon;
 mod error;
 mod ghidra;
+mod http_guard;
 mod import;
 mod java_path;
 mod jsonrpc;

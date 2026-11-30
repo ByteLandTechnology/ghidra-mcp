@@ -269,11 +269,7 @@ impl Drop for PendingRequestGuard<'_> {
 
 /// Returns the credential of one `Authorization: Bearer <token>` header.
 pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
+    let value = crate::http_guard::single_header(headers, header::AUTHORIZATION)?;
     let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
@@ -479,4 +475,36 @@ async fn on_failed_handshake(state: &McpState, md5: &str, token: &str) {
             },
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    /// Checks single-header bearer credential extraction and duplicate rejection.
+    #[test]
+    fn extracts_single_bearer_authorization_header() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(bearer_token(&headers), None);
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("  bearer secret-token "),
+        );
+        assert_eq!(bearer_token(&headers), None);
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer  secret-token "),
+        );
+        assert_eq!(bearer_token(&headers).as_deref(), Some("secret-token"));
+
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   "));
+        assert_eq!(bearer_token(&headers), None);
+
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer a"));
+        headers.append(header::AUTHORIZATION, HeaderValue::from_static("Bearer b"));
+        assert_eq!(bearer_token(&headers), None);
+    }
 }
