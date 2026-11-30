@@ -70,6 +70,7 @@
 | `state` | 共享状态：每个会话一个条目，以及作业。 |
 | `model` | 会话、作业和响应记录，以及会话状态机。 |
 | `error` | 类型化领域错误（`DomainError`）与 JSON-RPC 协议错误码。 |
+| `http_guard` | 无状态的 HTTP 请求头、媒体类型、`Host` 与 `Origin` 校验。 |
 | `config`、`paths` | `config.toml`、持久主目录和运行时目录。 |
 | `process` | 子进程、日志轮转（`RollingLogWriter`）、令牌脱敏和完整进程树停止。 |
 | `ghidra`、`java_path` | 查找 `analyzeHeadless`，以及面向 Java 的路径转换。 |
