@@ -135,6 +135,8 @@ async fn enforces_origin_and_host_policies() {
         "https://evil.example",
         "https://gemini.google.com",
         "http://evil.rebind.example:18489",
+        "http://user@127.0.0.1:18489",
+        "http://user@localhost:6274",
         "null",
     ] {
         let mut request = test_request(Method::POST, "/mcp", "{}");
