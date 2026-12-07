@@ -260,3 +260,188 @@ async fn accepts_firmware_import_flags_in_prepare() {
     let result = server.call("ghidra_upload".into(), arguments).await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
 }
+
+/// Makes an upload router and state without Ghidra processes.
+fn upload_router() -> (tempfile::TempDir, Arc<McpState>, Arc<UploadService>, Router) {
+    let root = tempfile::tempdir().unwrap();
+    let state = crate::state::test_state(root.path());
+    state.paths.ensure_layout().unwrap();
+    let uploads =
+        UploadService::new(state.clone(), authorities(), CancellationToken::new()).unwrap();
+    let app = Router::new()
+        .route("/upload", axum::routing::post(upload))
+        .with_state(uploads.clone());
+    (root, state, uploads, app)
+}
+
+/// Prepares an upload credential for `payload` and registers a ready session for its MD5.
+fn prepare_ready_upload(
+    state: &McpState,
+    uploads: &UploadService,
+    payload: &[u8],
+) -> (String, String) {
+    let md5 = format!("{:x}", md5::compute(payload));
+    let mut session = crate::model::SessionRecord::launching(
+        md5.clone(),
+        "sample.bin".to_string(),
+        "bridge-token".to_string(),
+    );
+    session.mark_ready();
+    state.put_session(&session).unwrap();
+    let (_, spec) = uploads
+        .prepare(
+            md5.clone(),
+            PrepareParams {
+                file_name: "sample.bin".to_string(),
+                size: NonZeroU64::new(payload.len() as u64).unwrap(),
+                processor: None,
+                compiler_spec: None,
+                loader: None,
+                base_address: None,
+                reimport: false,
+            },
+        )
+        .unwrap();
+    let authorization = spec["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (md5, authorization)
+}
+
+/// Builds a `POST /upload` request with `authorization` and raw `payload` bytes.
+fn post_upload_request(uri: &str, authorization: &str, payload: &'static [u8]) -> Request {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, authorization)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(payload))
+        .unwrap()
+}
+
+/// Reads the HTTP status and JSON body from one upload response.
+async fn upload_json_response(app: &Router, request: Request) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Checks that `POST /upload` refuses forbidden `Host` and `Origin` values before grant use.
+#[tokio::test]
+async fn post_upload_rejects_invalid_hosts_and_origins_with_json_403() {
+    let (_root, state, uploads, app) = upload_router();
+    let payload: &'static [u8] = b"\x7fELFupload-test";
+    let (md5, auth) = prepare_ready_upload(&state, &uploads, payload);
+
+    for bad_origin in [
+        "https://127.0.0.1:18489",
+        "http://127.0.0.1:6274",
+        "http://localhost:6274",
+        "http://127.0.0.1:18489/mcp",
+        "http://127.0.0.1:18489/?a=1",
+    ] {
+        let mut req = post_upload_request("/upload", &auth, payload);
+        req.headers_mut()
+            .insert(header::ORIGIN, bad_origin.parse().unwrap());
+        let (status, body) = upload_json_response(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{bad_origin}");
+        assert_eq!(body, json!({ "error": "upload Origin is not allowed" }));
+    }
+
+    let mut duplicate_origin = post_upload_request("/upload", &auth, payload);
+    duplicate_origin
+        .headers_mut()
+        .insert(header::ORIGIN, "http://127.0.0.1:18489".parse().unwrap());
+    duplicate_origin
+        .headers_mut()
+        .append(header::ORIGIN, "http://127.0.0.1:18489".parse().unwrap());
+    let (status, body) = upload_json_response(&app, duplicate_origin).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, json!({ "error": "upload Origin is not allowed" }));
+
+    let mut duplicate_host = post_upload_request("http://127.0.0.1:18489/upload", &auth, payload);
+    duplicate_host
+        .headers_mut()
+        .append(header::HOST, "127.0.0.1:18489".parse().unwrap());
+    let (status, body) = upload_json_response(&app, duplicate_host).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, json!({ "error": "upload Host is not allowed" }));
+
+    // Authority rejections occur before UploadGrant removal, so the grant stays valid.
+    let (status, body) =
+        upload_json_response(&app, post_upload_request("/upload", &auth, payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["session"]["md5"], md5);
+}
+
+/// Checks `Origin` parity, credential removal before `Content-Type`, and body discard.
+#[tokio::test]
+async fn post_upload_preserves_origin_parity_and_grant_consumption_order() {
+    let (_root, state, uploads, app) = upload_router();
+    let payload: &'static [u8] = b"\x7fELFparity-test";
+
+    for origin in [
+        None,
+        Some("http://127.0.0.1:18489"),
+        Some("http://LOCALHOST:18489"),
+        Some("http://user@127.0.0.1:18489"),
+    ] {
+        let (_, auth) = prepare_ready_upload(&state, &uploads, payload);
+        let mut req = post_upload_request("/upload", &auth, payload);
+        if let Some(origin) = origin {
+            req.headers_mut()
+                .insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        let (status, body) = upload_json_response(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{origin:?}: {body}");
+    }
+
+    let (_, auth) = prepare_ready_upload(&state, &uploads, payload);
+    let mut fallback_req = post_upload_request("http://127.0.0.1:18489/upload", &auth, payload);
+    fallback_req.headers_mut().remove(header::HOST);
+    fallback_req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "Application/Octet-Stream; boundary=raw".parse().unwrap(),
+    );
+    let (status, _) = upload_json_response(&app, fallback_req).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, auth) = prepare_ready_upload(&state, &uploads, payload);
+    let discarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = discarded.clone();
+    let chunks = futures::stream::iter([&payload[..4], &payload[4..]]).map(move |chunk| {
+        counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, std::io::Error>(chunk)
+    });
+    let wrong_media = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::HOST, "127.0.0.1:18489")
+        .header(header::AUTHORIZATION, &auth)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(chunks))
+        .unwrap();
+    let (status, body) = upload_json_response(&app, wrong_media).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        body,
+        json!({ "error": "upload Content-Type must be application/octet-stream" })
+    );
+    assert_eq!(
+        discarded.load(std::sync::atomic::Ordering::SeqCst),
+        payload.len()
+    );
+
+    let (status, body) =
+        upload_json_response(&app, post_upload_request("/upload", &auth, payload)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        json!({ "error": "upload credential has expired or was used" })
+    );
+}
