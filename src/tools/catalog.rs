@@ -47,7 +47,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("memory", "for memory data"),
     (
         "listing",
-        "for code units, data units, instructions, and flow overrides",
+        "for code units, data units, instructions, flow overrides, and address windows",
     ),
     ("global_variable", "for global variable data"),
     ("function", "for function data"),
@@ -247,7 +247,7 @@ pub(super) fn domain(name: &str) -> Option<&'static Domain> {
 /// # Panics
 ///
 /// Panics if the method name has no `.`, or if its domain is not in [`DOMAINS`].
-fn bridge_target(method: &str) -> Option<(&'static str, String)> {
+pub(super) fn bridge_target(method: &str) -> Option<(&'static str, String)> {
     let (prefix, operation) = method.split_once('.').expect("bridge method has a domain");
     let target = match prefix {
         // The bridge MCP server also does not show the contract.
@@ -262,6 +262,7 @@ fn bridge_target(method: &str) -> Option<(&'static str, String)> {
         "code_unit" | "data_unit" | "instruction" | "flow_override" => {
             ("listing", format!("{prefix}.{operation}"))
         }
+        "listing_window" => ("listing", format!("window.{operation}")),
         "function_call" => ("function", format!("call.{operation}")),
         "function_parameter" => ("function", format!("parameter.{operation}")),
         "function_local_variable" => ("function", format!("local_variable.{operation}")),
