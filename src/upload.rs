@@ -28,6 +28,9 @@ mod tests;
 pub use url::request_url;
 
 use crate::error::DomainError;
+use crate::http_guard::{
+    has_media_type, listener_host_permitted, single_header, validate_origin, OriginPolicy,
+};
 use crate::import::{is_gpr_path, ImportOptions, OpenOptions};
 use crate::project::{persist_binary_with_options, validate_file_name};
 use crate::state::McpState;
@@ -35,7 +38,7 @@ use anyhow::{Context, Result};
 use axum::{
     body::{Body, BodyDataStream},
     extract::State,
-    http::{header, uri::Authority, HeaderMap, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     Json,
 };
@@ -235,49 +238,16 @@ impl UploadService {
     /// Accepts only the Host of the listener. Accepts no Origin, or an `http`
     /// Origin of the listener. This stops DNS rebinding and cross-site browser requests.
     fn validate_authority(&self, uri: &Uri, headers: &HeaderMap) -> UploadResult<()> {
-        let host = if headers.contains_key(header::HOST) {
-            single_header(headers, header::HOST)
-        } else {
-            // HTTP/2 uses :authority, and a request can have no separate Host header.
-            uri.authority().map(Authority::as_str)
-        };
         require(
-            host.is_some_and(|host| self.authority_allowed(host)),
+            listener_host_permitted(uri, headers, &self.authorities),
             StatusCode::FORBIDDEN,
             "upload Host is not allowed",
         )?;
-        if headers.contains_key(header::ORIGIN) {
-            let origin_allowed = single_header(headers, header::ORIGIN)
-                .and_then(|origin| origin.parse::<Uri>().ok())
-                .is_some_and(|origin| {
-                    origin
-                        .scheme_str()
-                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"))
-                        && origin
-                            .authority()
-                            .is_some_and(|authority| self.authority_allowed(authority.as_str()))
-                        && origin.path() == "/"
-                        && origin.query().is_none()
-                });
-            require(
-                origin_allowed,
-                StatusCode::FORBIDDEN,
-                "upload Origin is not allowed",
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Returns `true` if `value` is one of the `host:port` forms of the listener.
-    fn authority_allowed(&self, value: &str) -> bool {
-        let Ok(authority) = value.parse::<Authority>() else {
-            return false;
-        };
-        self.authorities.iter().any(|allowed| {
-            let allowed: Authority = allowed.parse().expect("bound listener authority is valid");
-            authority.host().eq_ignore_ascii_case(allowed.host())
-                && authority.port_u16() == allowed.port_u16()
-        })
+        require(
+            validate_origin(headers, &self.authorities, OriginPolicy::ListenerHttp).is_ok(),
+            StatusCode::FORBIDDEN,
+            "upload Origin is not allowed",
+        )
     }
 
     /// Receives one upload. It examines the request, writes the bytes to a
@@ -290,15 +260,8 @@ impl UploadService {
         stream: &mut BodyDataStream,
     ) -> UploadResult<(StatusCode, Value)> {
         let grant = self.authorize(&uri, &headers)?;
-        let octet_stream = single_header(&headers, header::CONTENT_TYPE)
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| {
-                value
-                    .trim()
-                    .eq_ignore_ascii_case("application/octet-stream")
-            });
         require(
-            octet_stream,
+            has_media_type(&headers, "application/octet-stream"),
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "upload Content-Type must be application/octet-stream",
         )?;
@@ -452,14 +415,6 @@ async fn drain(stream: &mut BodyDataStream) {
         }
     };
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, discard).await;
-}
-
-/// Returns a header that occurs exactly once. A repeated header
-/// has the same effect as no header.
-fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
 }
 
 /// The result of the upload handler.
