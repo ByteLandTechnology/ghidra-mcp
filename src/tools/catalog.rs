@@ -247,7 +247,7 @@ pub(super) fn domain(name: &str) -> Option<&'static Domain> {
 /// # Panics
 ///
 /// Panics if the method name has no `.`, or if its domain is not in [`DOMAINS`].
-fn bridge_target(method: &str) -> Option<(&'static str, String)> {
+pub(super) fn bridge_target(method: &str) -> Option<(&'static str, String)> {
     let (prefix, operation) = method.split_once('.').expect("bridge method has a domain");
     let target = match prefix {
         // The bridge MCP server also does not show the contract.
@@ -266,8 +266,6 @@ fn bridge_target(method: &str) -> Option<(&'static str, String)> {
         "function_call" => ("function", format!("call.{operation}")),
         "function_parameter" => ("function", format!("parameter.{operation}")),
         "function_local_variable" => ("function", format!("local_variable.{operation}")),
-        "control_flow_graph" => ("function", format!("control_flow_graph.{operation}")),
-        "reference_context" => ("reference", format!("context.{operation}")),
         "data_type_category" => ("data_type", format!("category.{operation}")),
         _ => (DOMAINS[domain_index(prefix)].0, operation.to_string()),
     };

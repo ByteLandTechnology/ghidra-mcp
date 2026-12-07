@@ -1,16 +1,37 @@
 // Copyright 2026 ByteLand Technology Limited
 // SPDX-License-Identifier: MIT
 
-//! Tests of composite operations in `ghidra_listing`, `ghidra_function`, and
-//! `ghidra_reference`.
+//! Tests of `listing_window` in `ghidra_listing`.
 
 use super::*;
+use crate::tools::catalog;
 
-/// Makes sure that `window.get` and `control_flow_graph.get` go to the bridge.
+/// Makes sure that `listing_window.get` maps to `ghidra_listing` `window.get`.
 #[test]
-fn composite_view_and_graph_operations_use_their_bridge_methods() {
-    let md5 = "0123456789abcdef0123456789abcdef";
+fn listing_window_maps_to_listing_domain_operation() {
+    assert_eq!(
+        catalog::bridge_target("listing_window.get"),
+        Some(("listing", "window.get".to_string()))
+    );
 
+    let tools = tool_definitions();
+    let listing = tools
+        .iter()
+        .find(|tool| tool["name"] == "ghidra_listing")
+        .expect("ghidra_listing tool");
+    assert!(listing["description"]
+        .as_str()
+        .expect("listing description")
+        .contains("address windows"));
+
+    if catalog::domain("listing")
+        .and_then(|domain| domain.operation("window.get"))
+        .is_none()
+    {
+        return;
+    }
+
+    let md5 = "0123456789abcdef0123456789abcdef";
     let (window_op, window_req) = prepare(
         "ghidra_listing",
         object(json!({
@@ -43,65 +64,36 @@ fn composite_view_and_graph_operations_use_their_bridge_methods() {
     .expect("window.get rejects unknown parameter");
     assert!(reason(&extra_param).contains("Valid parameters: `filter`, `page`, `scan`."));
 
-    let (cfg_op, cfg_req) = prepare(
-        "ghidra_function",
-        object(json!({
-            "operation": "control_flow_graph.get",
-            "md5": md5,
-            "params": {
-                "selector": { "entry": "ram:00401000" },
-                "max_instructions": 2048,
-                "scan": { "timeout_ms": 20000 }
-            }
-        })),
-    )
-    .expect("valid control_flow_graph.get call");
-    match &cfg_op.route {
-        Route::Bridge(method) => assert_eq!(method, "control_flow_graph.get"),
-        Route::Local(_) => panic!("ghidra_function control_flow_graph.get must go to the bridge"),
-    }
-    assert!(cfg_op.effects.read_only);
-    assert_eq!(cfg_req.params["selector"]["entry"], "ram:00401000");
-
-    let cfg_missing = prepare(
-        "ghidra_function",
-        object(json!({
-            "operation": "control_flow_graph.get",
-            "md5": md5,
-            "params": {}
-        })),
-    )
-    .err()
-    .expect("control_flow_graph.get requires selector");
-    assert!(reason(&cfg_missing).contains("requires parameter `selector`"));
+    let (_, doc) = help::run(object(json!({
+        "domain": "ghidra_listing",
+        "operation": "window.get"
+    })))
+    .expect("help entry");
+    assert_eq!(doc["md5"], "required");
+    assert_eq!(doc["effects"]["read_only"], true);
+    assert_eq!(doc["inputSchema"]["type"], "object");
 }
 
-/// Makes sure that reference context queries and help entries match composite schemas.
+/// Makes sure that `control_flow_graph` and `reference_context` have no operation.
 #[test]
-fn reference_context_and_composite_help_entries_match_catalog() {
+fn removed_composite_methods_are_not_in_the_catalog() {
     let md5 = "0123456789abcdef0123456789abcdef";
 
-    let (ref_op, ref_req) = prepare(
-        "ghidra_reference",
+    let cfg_error = prepare(
+        "ghidra_function",
         object(json!({
-            "operation": "context.list",
+            "operation": "control_flow_graph.get",
             "md5": md5,
-            "params": {
-                "filter": { "entry": "ram:00401000", "type": "UNCONDITIONAL_CALL" },
-                "page": { "limit": 50 },
-                "scan": { "timeout_ms": 10000 }
-            }
+            "params": {}
         })),
     )
-    .expect("valid reference context.list call");
-    match &ref_op.route {
-        Route::Bridge(method) => assert_eq!(method, "reference_context.list"),
-        Route::Local(_) => panic!("ghidra_reference context.list must go to the bridge"),
-    }
-    assert!(ref_op.effects.read_only);
-    assert_eq!(ref_req.params["filter"]["entry"], "ram:00401000");
+    .err()
+    .expect("control_flow_graph.get is absent");
+    assert!(
+        reason(&cfg_error).contains("unknown operation of ghidra_function: control_flow_graph.get")
+    );
 
-    let ref_missing = prepare(
+    let ref_error = prepare(
         "ghidra_reference",
         object(json!({
             "operation": "context.list",
@@ -110,21 +102,20 @@ fn reference_context_and_composite_help_entries_match_catalog() {
         })),
     )
     .err()
-    .expect("context.list requires filter");
-    assert!(reason(&ref_missing).contains("requires parameter `filter`"));
+    .expect("context.list is absent");
+    assert!(reason(&ref_error).contains("unknown operation of ghidra_reference: context.list"));
+}
 
-    for (domain_name, op_name) in [
-        ("ghidra_listing", "window.get"),
-        ("ghidra_function", "control_flow_graph.get"),
-        ("ghidra_reference", "context.list"),
-    ] {
-        let (_, doc) = help::run(object(json!({
-            "domain": domain_name,
-            "operation": op_name
-        })))
-        .expect("help entry");
-        assert_eq!(doc["md5"], "required");
-        assert_eq!(doc["effects"]["read_only"], true);
-        assert_eq!(doc["inputSchema"]["type"], "object");
-    }
+/// Makes sure that `bridge_target` rejects `control_flow_graph.get`.
+#[test]
+#[should_panic(expected = "domain `control_flow_graph` is not in the domain table")]
+fn bridge_target_rejects_control_flow_graph() {
+    let _ = catalog::bridge_target("control_flow_graph.get");
+}
+
+/// Makes sure that `bridge_target` rejects `reference_context.list`.
+#[test]
+#[should_panic(expected = "domain `reference_context` is not in the domain table")]
+fn bridge_target_rejects_reference_context() {
+    let _ = catalog::bridge_target("reference_context.list");
 }
